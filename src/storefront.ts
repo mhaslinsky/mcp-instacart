@@ -131,7 +131,8 @@ export async function readCart(dialog: Locator): Promise<CartSummary> {
 export function parseCartRow(row: { label: string; text: string; href?: string | null }) {
   const name = row.label.match(/^Increment quantity of (.+)$/)?.[1]?.trim();
   const lines = row.text.split("\n").map(line => line.trim());
-  const quantityLine = lines.find(line => /^\d+(?:\.\d+)?\s+(?:ct|lb|oz)$/i.test(line));
+  // The stepper's quantity follows any standalone package size line in the row.
+  const quantityLine = lines.filter(line => /^\d+(?:\.\d+)?\s+(?:ct|lb|oz)$/i.test(line)).at(-1);
   const quantity = Number(quantityLine?.match(/^[\d.]+/)?.[0]);
   const price = lines.find(line => /^\$[\d,]+\.\d{2}$/.test(line));
   if (!name || !Number.isFinite(quantity) || quantity <= 0 || !price) throw new Error("Could not read cart item");

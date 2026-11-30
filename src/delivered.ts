@@ -43,6 +43,29 @@ interface ReceiptItem {
   price: string;
 }
 
+// null: the label is the bare name; undefined: the label belongs to another product.
+function receiptSize(label: string, name: string) {
+  if (label === name) return null;
+  if (!label.startsWith(`${name} (`)) return undefined;
+  return label.slice(name.length).trim().match(/^\(([^()]+)\)$/)?.[1];
+}
+
+// Narrow by size, then by price; any tie left must be interchangeable rows.
+function pickReceiptItem(candidates: ReceiptItem[], name: string, knownSize: string | undefined, orderPrice: number | undefined) {
+  let pool = candidates;
+  const narrowings = [
+    (item: ReceiptItem) => knownSize !== undefined && receiptSize(item.label, name) === knownSize,
+    (item: ReceiptItem) => amount(item.price) === orderPrice,
+  ];
+  for (const keep of narrowings) {
+    if (pool.length <= 1) break;
+    const narrowed = pool.filter(keep);
+    if (narrowed.length > 0) pool = narrowed;
+  }
+  const [first] = pool;
+  return first && pool.every(item => item.label === first.label && item.price === first.price) ? first : undefined;
+}
+
 export function parseDeliveredOrder(order: OrderDelivery, receiptItems: ReceiptItem[]) {
   if (order.workflowState !== "delivered" || !order.retailer?.name ||
       !order.legacyOrderUuid || !Number.isFinite(Date.parse(order.deliveredAt)) ||
@@ -65,17 +88,21 @@ export function parseDeliveredOrder(order: OrderDelivery, receiptItems: ReceiptI
       throw new Error(`Incomplete delivered order line ${index + 1}`);
     }
 
-    const matches = unusedReceiptItems.filter(item =>
-      item.label === product.name || item.label.startsWith(`${product.name} (`));
-    const receipt = matches.length === 1 ? matches[0] : matches.find(item => amount(item.price) === orderPrice);
+    const knownSize = view?.displaySizeWithUnitString || view?.displaySizeString;
+    const candidates = unusedReceiptItems.filter(item => receiptSize(item.label, product.name) !== undefined);
+    const zeroRows = candidates.filter(item => amount(item.price) === 0);
+    const chargedRows = candidates.filter(item => amount(item.price) !== 0);
+    // A refunded line never takes a charged row, so the unmatched-charge check still sees it.
+    const receipt = refunded
+      ? zeroRows[0]
+      : pickReceiptItem(chargedRows.length > 0 ? chargedRows : zeroRows, product.name, knownSize, orderPrice);
     const receiptPrice = amount(receipt?.price);
     if (!refunded && receiptPrice === undefined) {
       throw new Error(`Could not match receipt line ${index + 1}`);
     }
     if (receipt) unusedReceiptItems.splice(unusedReceiptItems.indexOf(receipt), 1);
 
-    const size = receipt?.label.slice(product.name.length).trim().match(/^\((.+)\)$/)?.[1] ||
-      view?.displaySizeWithUnitString || view?.displaySizeString || null;
+    const size = (receipt && receiptSize(receipt.label, product.name)) || knownSize || null;
     const unitPrice = amount(view?.priceDescriptionString?.match(/^\$[\d,]+\.\d{2}/)?.[0]);
 
     const from = pounds(view?.orderedQuantityDisplaySizeString);

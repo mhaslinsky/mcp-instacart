@@ -47,7 +47,58 @@ test("rejects undelivered, empty, and incomplete order data", () => {
   assert.throws(() => parseDeliveredOrder({ ...order, orderItems: [] }, []), /Missing delivered order details/);
   assert.throws(() => parseDeliveredOrder({
     ...order,
-    orderItems: [{ status: "found", selectedQuantityValue: 1, currentItem: { name: "Test apples" } }],
+    orderItems: [{ status: "found", selectedQuantityValue: 1, currentItem: { name: "Test apples", basketProduct: { item: { productId: "410" } } } }],
   }, []), /Incomplete delivered order line 1/);
   assert.throws(() => parseDeliveredOrder(order, []), /Could not match receipt line 1/);
+});
+
+const line = (name: string, productId: string, price: string, size?: string) => ({
+  name,
+  basketProduct: { item: { productId } },
+  viewSection: { customerPriceString: price, displaySizeString: size },
+});
+const orderWith = (orderItems: unknown[]) => ({ ...order, orderItems });
+
+test("refunded lines leave charged receipt rows to the delivered line with the same name", () => {
+  const receipt = parseDeliveredOrder(orderWith([
+    { status: "refunded", selectedQuantityValue: 1, item: line("Test kiwis", "420", "$3.00") },
+    { status: "found", selectedQuantityValue: 1, currentItem: line("Test kiwis", "420", "$3.00") },
+  ]), [{ label: "Test kiwis", price: "$2.75" }]);
+  assert.deepEqual(receipt.lines.map(entry => [entry.refunded, entry.final_price]), [[true, 0], [false, 2.75]]);
+});
+
+test("rejects a charged receipt row that only a refunded line could claim", () => {
+  assert.throws(() => parseDeliveredOrder(orderWith([
+    { status: "refunded", selectedQuantityValue: 1, item: line("Test kiwis", "420", "$3.00") },
+  ]), [{ label: "Test kiwis", price: "$3.00" }]), /Could not match all charged receipt lines/);
+});
+
+test("matches same-name lines by size, then by price, and ignores longer names", () => {
+  const receipt = parseDeliveredOrder(orderWith([
+    { status: "found", selectedQuantityValue: 1, currentItem: line("Test milk", "430", "$4.00", "64 oz") },
+    { status: "found", selectedQuantityValue: 1, currentItem: line("Test milk", "431", "$2.00", "16 oz") },
+    { status: "found", selectedQuantityValue: 1, currentItem: line("Test bread", "432", "$5.00") },
+    { status: "found", selectedQuantityValue: 1, currentItem: line("Test bread", "433", "$3.00") },
+    { status: "found", selectedQuantityValue: 1, currentItem: line("Test bread (Rye)", "434", "$6.00") },
+  ]), [
+    { label: "Test milk (16 oz)", price: "$1.80" },
+    { label: "Test milk (64 oz)", price: "$3.90" },
+    { label: "Test bread (Rye) (24 oz)", price: "$6.00" },
+    { label: "Test bread", price: "$3.00" },
+    { label: "Test bread", price: "$5.00" },
+  ]);
+  assert.deepEqual(receipt.lines.map(entry => [entry.store_product_id, entry.size, entry.final_price]), [
+    ["430", "64 oz", 3.9],
+    ["431", "16 oz", 1.8],
+    ["432", null, 5],
+    ["433", null, 3],
+    ["434", "24 oz", 6],
+  ]);
+});
+
+test("rejects same-name lines that no size or price can tell apart", () => {
+  assert.throws(() => parseDeliveredOrder(orderWith([
+    { status: "found", selectedQuantityValue: 1, currentItem: line("Test bread", "432", "$5.00") },
+    { status: "found", selectedQuantityValue: 1, currentItem: line("Test bread", "433", "$5.00") },
+  ]), [{ label: "Test bread", price: "$4.00" }, { label: "Test bread", price: "$4.50" }]), /Could not match receipt line 1/);
 });
