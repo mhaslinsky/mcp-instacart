@@ -121,8 +121,9 @@ export function parseDeliveredOrder(order: OrderDelivery, receiptItems: ReceiptI
   // Rows labeled with a line's own size go to that line before any price comparison.
   for (const line of delivered) {
     if (line.knownSize === undefined) continue;
-    const sized = candidatesFor(line).filter(item => receiptSize(item.label, line.name) === line.knownSize);
-    const pick = interchangeable(preferPriceKind(sized, line.orderPrice));
+    const sized = candidatesFor(line).filter(item => receiptSize(item.label, line.name) === line.knownSize &&
+      (amount(item.price) === 0) === (line.orderPrice === 0));
+    const pick = interchangeable(sized);
     if (pick) claim(line, pick);
   }
   // Repeat so a line whose match is clear frees the remaining rows for an ambiguous one.
@@ -139,13 +140,18 @@ export function parseDeliveredOrder(order: OrderDelivery, receiptItems: ReceiptI
   const unmatched = delivered.find(line => !line.receipt || amount(line.receipt.price) === undefined);
   if (unmatched) throw new Error(`Could not match receipt line ${unmatched.index + 1}`);
 
-  // A refunded line takes only $0.00 rows, so the unmatched-charge check still sees a charged one.
-  for (const line of parsed.filter(entry => entry.refunded)) {
-    const zeroRows = candidatesFor(line).filter(item => amount(item.price) === 0);
-    if (zeroRows.length === 0) continue;
-    const pick = pickReceiptItem(zeroRows, line.name, line.knownSize, 0);
-    if (!pick) throw new Error(`Could not match receipt line ${line.index + 1}`);
-    claim(line, pick);
+  // A refunded line takes only $0.00 rows of its own size; an unclear one keeps its order-detail size.
+  for (let progress = true; progress;) {
+    progress = false;
+    for (const line of parsed.filter(entry => entry.refunded && !entry.receipt)) {
+      const zeroRows = candidatesFor(line).filter(item => amount(item.price) === 0 &&
+        (line.knownSize === undefined || [null, line.knownSize].includes(receiptSize(item.label, line.name) ?? null)));
+      const pick = pickReceiptItem(zeroRows, line.name, line.knownSize, 0);
+      if (pick) {
+        claim(line, pick);
+        progress = true;
+      }
+    }
   }
 
   if (unusedReceiptItems.some(item => amount(item.price) !== 0)) {

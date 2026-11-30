@@ -143,3 +143,31 @@ test("matches $0.00 rows by size for refunded and free lines", () => {
     ["470", "16 oz", 0], ["471", "64 oz", 0], ["472", "8 oz", 0], ["473", "32 oz", 5],
   ]);
 });
+
+test("a charged line takes the charged row when a same-name $0.00 row is also listed", () => {
+  const receipt = parseDeliveredOrder(orderWith([
+    { status: "refunded", selectedQuantityValue: 1, item: line("Test kiwis", "480", "$3.00") },
+    { status: "found", selectedQuantityValue: 1, currentItem: line("Test kiwis", "480", "$3.00") },
+  ]), [{ label: "Test kiwis", price: "$0.00" }, { label: "Test kiwis", price: "$2.75" }]);
+  assert.deepEqual(receipt.lines.map(entry => [entry.refunded, entry.final_price]), [[true, 0], [false, 2.75]]);
+});
+
+test("a charged sized line skips a $0.00 row of its size", () => {
+  const receipt = parseDeliveredOrder(orderWith([
+    { status: "found", selectedQuantityValue: 1, currentItem: line("Test milk", "490", "$4.00", "16 oz") },
+    { status: "refunded", selectedQuantityValue: 1, item: line("Test milk", "491", "$4.00", "16 oz") },
+  ]), [{ label: "Test milk (16 oz)", price: "$0.00" }, { label: "Test milk", price: "$3.80" }]);
+  assert.deepEqual(receipt.lines.map(entry => [entry.refunded, entry.final_price]), [[false, 3.8], [true, 0]]);
+});
+
+test("refunded lines match in any order and keep their own size when unclear", () => {
+  const rows = [{ label: "Test milk (16 oz)", price: "$0.00" }, { label: "Test milk (64 oz)", price: "$0.00" }];
+  const unsized = { status: "refunded", selectedQuantityValue: 1, item: line("Test milk", "500", "$2.00") };
+  const sized = { status: "refunded", selectedQuantityValue: 1, item: line("Test milk", "501", "$2.00", "16 oz") };
+  const other = { status: "refunded", selectedQuantityValue: 1, item: line("Test milk", "502", "$5.00", "32 oz") };
+  for (const items of [[unsized, sized], [sized, unsized]]) {
+    const sizes = parseDeliveredOrder(orderWith(items), rows).lines.map(entry => [entry.store_product_id, entry.size]);
+    assert.deepEqual(sizes.sort(), [["500", "64 oz"], ["501", "16 oz"]]);
+  }
+  assert.equal(parseDeliveredOrder(orderWith([other]), rows).lines[0].size, "32 oz");
+});
