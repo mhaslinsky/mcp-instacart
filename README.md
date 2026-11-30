@@ -29,7 +29,7 @@ Part of [Strider Labs](https://github.com/striderlabsdev/striderlabs) — action
 2. Restart Claude.
 3. Tell Claude: *"Order my usual groceries for delivery tomorrow morning"*
 
-Your agent can now place orders. That's it.
+Your agent can now search, manage the cart and read delivered orders. Placing orders is disabled.
 
 ---
 
@@ -50,7 +50,7 @@ npx @striderlabs/mcp-instacart
 - 🛒 **Search for products** by name or category
 - 📦 **Browse stores** and product availability
 - 🏪 **Add to cart** with quantities and special requests
-- 💳 **Place orders** with delivery time selection
+- 💳 **Order preview** (placing orders is disabled)
 - 📍 **Track orders** with real-time status
 - 🔐 **Persistent sessions** - stay logged in across restarts
 - 🔄 **Automatic MFA** - handles multi-factor authentication

@@ -15,6 +15,9 @@ import {
   type SessionInfo,
 } from "./auth.js";
 
+import { readDeliveredOrder } from "./delivered.js";
+import { addSearchItem, currentStoreSlug, openCart, openSearch, readCart, removeCartItem, searchCards } from "./storefront.js";
+
 const INSTACART_BASE_URL = "https://www.instacart.com";
 const DEFAULT_TIMEOUT = 60000;
 
@@ -245,293 +248,46 @@ export async function initiateLogin(): Promise<{ loginUrl: string; instructions:
   }
 }
 
-/**
- * Search for products on Instacart
- */
-export async function searchProducts(query: string, maxResults: number = 10): Promise<ProductResult[]> {
+export async function searchProducts(query: string, maxResults = 10, storeSlug?: string): Promise<ProductResult[]> {
   const { page } = await initBrowser();
+  await openSearch(page, INSTACART_BASE_URL, query, storeSlug);
+  if (storeSlug) return searchCards(page, maxResults, storeSlug);
 
-  try {
-    const searchUrl = `${INSTACART_BASE_URL}/store/search/${encodeURIComponent(query)}`;
-    await page.goto(searchUrl, { waitUntil: "domcontentloaded", timeout: DEFAULT_TIMEOUT });
-
-    // Wait for product results — covers both the new [role="region"] structure and legacy selectors
-    await page.waitForSelector(
-      '[role="region"][aria-label^="Results for"] li, li[data-testid^="item_list_item_items_"], [role="group"][aria-label*="product card"]',
-      { timeout: 15000 }
-    ).catch(() => {});
-
-    // Give extra time for dynamic content
-    await page.waitForTimeout(2000);
-
-    // Extract product data using current Instacart DOM structure
-    const products = await page.evaluate((max: number) => {
-      const results: ProductResult[] = [];
-
-      // Primary: search results region (actual search hits, not "customers also bought" carousels)
-      const resultsRegion = document.querySelector('[role="region"][aria-label^="Results for"]');
-      let productItems: NodeListOf<Element> | Element[] = resultsRegion
-        ? resultsRegion.querySelectorAll('li')
-        : document.querySelectorAll('li[data-testid^="item_list_item_items_"]:not([inert])');
-
-      if (productItems.length === 0) {
-        productItems = document.querySelectorAll('[role="group"][aria-label*="product card"]');
-      }
-
-      if (productItems.length === 0) {
-        const articles = document.querySelectorAll('article');
-        const matching = Array.from(articles).filter((el) => {
-          const text = el.textContent || '';
-          return /\$\d+\.\d{2}/.test(text) && !!el.querySelector('button[aria-label*="add" i], button[aria-label*="Add"]');
-        });
-        if (matching.length > 0) productItems = matching;
-      }
-
-      productItems.forEach((item, index) => {
-        if (index >= max) return;
-        if ((item as HTMLElement).hasAttribute?.('inert') || item.getAttribute('aria-hidden') === 'true') return;
-
-        const itemAriaLabel = item.getAttribute('aria-label') || '';
-        const isSlideWrapper = /^slide \d+ of \d+$/i.test(itemAriaLabel);
-
-        let name = '';
-
-        // Best source: add-button aria-label — handles two formats:
-        //   New: "Add 1 pkg Product Name"  (name may contain commas)
-        //   Old: "Add 1, Product Name, $X.XX"
-        const addButton = item.querySelector('button[aria-label^="Add "]');
-        if (addButton) {
-          const lbl = addButton.getAttribute('aria-label') || '';
-          const newFmt = lbl.match(/^Add \d+(?:\s+(?:pkg|item|unit|ea|ct|lb|oz|bag|box|can|jar|bottle|bunch|each))?\s+(.+)/i);
-          if (newFmt) {
-            name = newFmt[1].trim();
-          } else {
-            const parts = lbl.split(',');
-            if (parts.length >= 2) name = parts[1].trim();
-          }
-        }
-
-        if (!name) {
-          const nameEl = item.querySelector('[data-testid*="name"], [class*="ItemName"]');
-          name = nameEl?.textContent?.trim() || '';
-        }
-
-        // img alt is reliable on Instacart product cards
-        if (!name) {
-          const img = item.querySelector('img[data-testid="item-card-image"], img[alt]:not([alt=""])') as HTMLImageElement | null;
-          if (img) name = img.getAttribute('alt') || '';
-        }
-
-        if (!name && !isSlideWrapper && itemAriaLabel) {
-          name = itemAriaLabel.replace(' product card', '').trim();
-        }
-
-        // Skip brand logos and other non-product images that slipped through
-        if (/\b(logo|banner|icon)\b/i.test(name)) return;
-
-        const textContent = item.textContent || '';
-        let price = '';
-        const currentPriceMatch = textContent.match(/Current price:?\s*\$?([\d.]+)/i);
-        const simplePriceMatch = textContent.match(/\$([\d]+\.[\d]{2})/);
-        if (currentPriceMatch) price = `$${currentPriceMatch[1]}`;
-        else if (simplePriceMatch) price = `$${simplePriceMatch[1]}`;
-
-        const perUnitMatch = textContent.match(/\$([\d.]+)\s*\/?\s*(lb|oz|ct|each|ea)/i);
-        const pricePerUnit = perUnitMatch ? `$${perUnitMatch[1]} / ${perUnitMatch[2]}` : undefined;
-
-        const quantityMatch = textContent.match(/(\d+(?:\.\d+)?\s*(?:oz|lb|ct|fl oz|gal|pt|qt))/i);
-        const quantity = quantityMatch ? quantityMatch[1].trim() : undefined;
-
-        const imageEl = item.querySelector('img') as HTMLImageElement;
-
-        let storeName: string | undefined;
-        const retailerEl = item.querySelector('[data-testid*="retailer"], [aria-label="retailer"] h3');
-        if (retailerEl) {
-          storeName = retailerEl.textContent?.trim();
-        } else {
-          const parentSection = item.closest('section, [data-testid*="store"]');
-          const storeNameEl = parentSection?.querySelector('h2, h3, [data-testid*="store-name"]');
-          storeName = storeNameEl?.textContent?.trim();
-        }
-
-        const outOfStock = textContent.toLowerCase().includes('out of stock') ||
-          textContent.toLowerCase().includes('unavailable') ||
-          textContent.toLowerCase().includes('sold out');
-
-        if (name) {
-          results.push({ name, price, pricePerUnit, quantity, imageUrl: imageEl?.src || undefined, storeName, inStock: !outOfStock });
-        }
-      });
-
-      return results;
-    }, maxResults);
-
-    return products;
-  } catch (error) {
-    throw new Error(`Failed to search products: ${error instanceof Error ? error.message : String(error)}`);
-  }
+  const generic = await searchCards(page, maxResults).catch(() => []);
+  if (generic.length > 0) return generic;
+  const stores = await getAvailableStores();
+  const store = stores.find(candidate => candidate.slug);
+  if (!store?.slug) throw new Error("Could not resolve a store for search");
+  return searchProductsInStore(query, store.slug, maxResults);
 }
 
-/**
- * Add item to cart
- */
-export async function addToCart(productQuery: string, quantity: number = 1): Promise<{ success: boolean; message: string; cartCount?: number }> {
+export async function addToCart(productQuery: string, quantity = 1, storeSlug?: string): Promise<{ success: boolean; message: string; cartCount?: number }> {
+  if (!Number.isSafeInteger(quantity) || quantity < 1) throw new Error("Quantity must be a positive integer");
+  const [product] = await searchProducts(productQuery, 1, storeSlug);
+  if (!product) throw new Error("No matching product to add");
   const { page } = await initBrowser();
-
-  try {
-    // First search for the product
-    const searchUrl = `${INSTACART_BASE_URL}/store/search/${encodeURIComponent(productQuery)}`;
-    await page.goto(searchUrl, { waitUntil: "domcontentloaded", timeout: DEFAULT_TIMEOUT });
-
-    // Wait for results - modern selector uses li with data-testid, fallback to legacy
-    await page.waitForSelector('li[data-testid^="item_list_item_items_"], [role="group"][aria-label*="product card"]', {
-      timeout: 15000,
-    });
-
-    await page.waitForTimeout(2000);
-
-    // Find the first "Add" button - modern Instacart uses aria-label starting with "Add "
-    // Pattern: "Add 1, Banana, $0.25, each" or similar
-    let addButton = await page.$('button[aria-label^="Add "]');
-
-    // Fallback to legacy patterns if modern selector fails
-    if (!addButton) {
-      addButton = await page.$('button[aria-label*="Add 1"]');
-    }
-
-    if (!addButton) {
-      // Last resort: look for any button containing "Add" text
-      const fallbackAddButton = await page.$('button:has-text("Add")');
-      if (fallbackAddButton) {
-        await fallbackAddButton.click();
-      } else {
-        throw new Error("No products found for query or could not find Add button");
-      }
-    } else {
-      await addButton.click();
-    }
-
-    await page.waitForTimeout(1500);
-
-    // Verify item was actually added: wait up to 3s for a toast notification or cart count change
-    const confirmed = await Promise.race([
-      page.waitForSelector('[data-testid*="toast"], [class*="toast" i], [role="status"]', { timeout: 3000 })
-        .then(() => true).catch(() => false),
-      page.waitForSelector('button[aria-label*="View Cart"]', { timeout: 3000 })
-        .then(async (btn) => {
-          const label = await btn?.getAttribute('aria-label');
-          return !!(label && /\d/.test(label));
-        }).catch(() => false),
-    ]);
-
-    if (!confirmed) {
-      // Try alternative add-to-cart selectors introduced in May 2026 redesign
-      const altButton = await page.$('[data-testid*="add-to-cart"], button[aria-label*="add" i]');
-      if (altButton) {
-        await altButton.click();
-        await page.waitForTimeout(1000);
-      }
-    }
-
-    // Handle quantity if more than 1
-    if (quantity > 1) {
-      for (let i = 1; i < quantity; i++) {
-        const incrementButton = await page.$('button[aria-label*="Increase"], button[aria-label*="increase"], button[aria-label*="Add 1 more"]');
-        if (incrementButton) {
-          await incrementButton.click();
-          await page.waitForTimeout(500);
-        }
-      }
-    }
-
-    // Get current cart count from the cart button
-    const cartButton = await page.$('button[aria-label*="View Cart"]');
-    let cartCount: number | undefined;
-    if (cartButton) {
-      const cartLabel = await cartButton.getAttribute('aria-label');
-      const countMatch = cartLabel?.match(/Items in cart: (\d+)/);
-      cartCount = countMatch ? parseInt(countMatch[1], 10) : undefined;
-    }
-
-    return {
-      success: true,
-      message: `Added ${quantity}x "${productQuery}" to cart`,
-      cartCount,
-    };
-  } catch (error) {
-    throw new Error(`Failed to add to cart: ${error instanceof Error ? error.message : String(error)}`);
-  }
+  const cartCount = await addSearchItem(page, INSTACART_BASE_URL, product.name, quantity, storeSlug ?? product.storeSlug);
+  return { success: true, message: `Added ${quantity}x "${product.name}" to cart`, cartCount };
 }
 
-/**
- * View current cart
- */
-export async function viewCart(): Promise<CartSummary> {
+export async function removeFromCart(product: string, storeSlug: string) {
   const { page } = await initBrowser();
+  await removeCartItem(await openCart(page, INSTACART_BASE_URL, storeSlug), product);
+  return { success: true, message: `Removed "${product}" from cart` };
+}
 
-  try {
-    await page.goto(`${INSTACART_BASE_URL}/store/checkout`, { waitUntil: "domcontentloaded", timeout: DEFAULT_TIMEOUT });
+export async function viewCart(storeSlug?: string): Promise<CartSummary> {
+  const { page } = await initBrowser();
+  const slug = storeSlug ?? currentStoreSlug(page, INSTACART_BASE_URL)
+    ?? (await getAvailableStores()).find(store => store.slug)?.slug;
+  if (!slug) throw new Error("Could not resolve a store for the cart");
+  return readCart(await openCart(page, INSTACART_BASE_URL, slug));
+}
 
-    // Wait for cart to load
-    await page.waitForTimeout(2000);
-
-    // Check for empty cart
-    const emptyCart = await page.$('[class*="empty-cart"], [data-testid="empty-cart"], :text("Your cart is empty")');
-    if (emptyCart) {
-      return {
-        items: [],
-        subtotal: "$0.00",
-        total: "$0.00",
-        itemCount: 0,
-      };
-    }
-
-    // Extract cart items
-    const cartData = await page.evaluate(() => {
-      const items: CartItem[] = [];
-      const cartItems = document.querySelectorAll('[data-testid="cart-item"], [class*="CartItem"], [class*="cart-item"]');
-
-      cartItems.forEach((item) => {
-        const nameEl = item.querySelector('[data-testid="item-name"], [class*="ItemName"], .item-name');
-        const priceEl = item.querySelector('[data-testid="item-price"], [class*="ItemPrice"], .item-price');
-        const qtyEl = item.querySelector('[data-testid="quantity"], [class*="Quantity"], input[type="number"]');
-
-        const name = nameEl?.textContent?.trim() || "Unknown Item";
-        const price = priceEl?.textContent?.trim() || "$0.00";
-        const quantity = qtyEl ? parseInt((qtyEl as HTMLInputElement).value || qtyEl.textContent || "1", 10) : 1;
-
-        items.push({ name, quantity, price });
-      });
-
-      // Get totals
-      const subtotalEl = document.querySelector('[data-testid="subtotal"], [class*="Subtotal"], :text("Subtotal")');
-      const totalEl = document.querySelector('[data-testid="total"], [class*="Total"]:not([class*="Subtotal"]), :text("Total")');
-      const deliveryEl = document.querySelector('[data-testid="delivery-fee"], [class*="DeliveryFee"]');
-      const serviceEl = document.querySelector('[data-testid="service-fee"], [class*="ServiceFee"]');
-      const taxEl = document.querySelector('[data-testid="tax"], [class*="Tax"]');
-
-      const extractPrice = (el: Element | null): string => {
-        if (!el) return "";
-        const text = el.textContent || "";
-        const match = text.match(/\$[\d.]+/);
-        return match ? match[0] : "";
-      };
-
-      return {
-        items,
-        subtotal: extractPrice(subtotalEl) || "$0.00",
-        deliveryFee: extractPrice(deliveryEl) || undefined,
-        serviceFee: extractPrice(serviceEl) || undefined,
-        tax: extractPrice(taxEl) || undefined,
-        total: extractPrice(totalEl) || "$0.00",
-        itemCount: items.reduce((sum, item) => sum + item.quantity, 0),
-      };
-    });
-
-    return cartData;
-  } catch (error) {
-    throw new Error(`Failed to view cart: ${error instanceof Error ? error.message : String(error)}`);
-  }
+export async function getDeliveredOrder(offset = 0) {
+  if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("Order offset must be a nonnegative integer");
+  const { page } = await initBrowser();
+  return readDeliveredOrder(page, INSTACART_BASE_URL, offset);
 }
 
 /**
@@ -568,7 +324,7 @@ export async function clearCart(): Promise<{ success: boolean; message: string }
 /**
  * Preview order (get order summary without placing)
  */
-export async function previewOrder(): Promise<{
+export async function previewOrder(storeSlug?: string): Promise<{
   canPlace: boolean;
   summary: CartSummary;
   deliveryWindow?: string;
@@ -578,10 +334,9 @@ export async function previewOrder(): Promise<{
   const { page } = await initBrowser();
 
   try {
+    const cart = await viewCart(storeSlug);
     await page.goto(`${INSTACART_BASE_URL}/store/checkout`, { waitUntil: "domcontentloaded", timeout: DEFAULT_TIMEOUT });
     await page.waitForTimeout(2000);
-
-    const cart = await viewCart();
     const issues: string[] = [];
 
     const loginRequired = await page.$('[data-testid="login-prompt"], button:has-text("Log in to checkout")');
@@ -622,57 +377,18 @@ export async function previewOrder(): Promise<{
 /**
  * Place order (requires explicit confirmation)
  */
-export async function placeOrder(confirmPlacement: boolean): Promise<OrderConfirmation | { requiresConfirmation: true; preview: Awaited<ReturnType<typeof previewOrder>> }> {
-  if (!confirmPlacement) {
-    const preview = await previewOrder();
+export async function placeOrder(confirmPlacement: boolean, storeSlug?: string): Promise<OrderConfirmation | { requiresConfirmation: true; preview: Awaited<ReturnType<typeof previewOrder>> }> {
+  if (confirmPlacement !== true) {
+    const preview = await previewOrder(storeSlug);
     return {
       requiresConfirmation: true,
       preview,
     };
   }
 
-  const { page } = await initBrowser();
-
-  try {
-    await page.goto(`${INSTACART_BASE_URL}/store/checkout`, { waitUntil: "domcontentloaded", timeout: DEFAULT_TIMEOUT });
-    await page.waitForTimeout(2000);
-
-    const preview = await previewOrder();
-    if (!preview.canPlace) {
-      throw new Error(`Cannot place order: ${preview.issues?.join(", ") || "Unknown issue"}`);
-    }
-
-    const placeOrderButton = await page.$(
-      '[data-testid="place-order"], button:has-text("Place order"), button:has-text("Submit order")'
-    );
-
-    if (!placeOrderButton) {
-      throw new Error("Could not find place order button");
-    }
-
-    await placeOrderButton.click();
-
-    await page.waitForURL(/\/orders\/|\/confirmation/, { timeout: 30000 });
-    await page.waitForTimeout(2000);
-
-    const confirmation = await page.evaluate(() => {
-      const orderIdEl = document.querySelector('[data-testid="order-id"], [class*="OrderId"]');
-      const deliveryEl = document.querySelector('[data-testid="estimated-delivery"], [class*="EstimatedDelivery"]');
-      const totalEl = document.querySelector('[data-testid="order-total"], [class*="OrderTotal"]');
-      const storeEl = document.querySelector('[data-testid="store-name"], [class*="StoreName"]');
-
-      return {
-        orderId: orderIdEl?.textContent?.trim() || "Unknown",
-        estimatedDelivery: deliveryEl?.textContent?.trim() || "Unknown",
-        total: totalEl?.textContent?.trim() || "Unknown",
-        storeName: storeEl?.textContent?.trim() || "Unknown",
-      };
-    });
-
-    return confirmation;
-  } catch (error) {
-    throw new Error(`Failed to place order: ${error instanceof Error ? error.message : String(error)}`);
-  }
+  // The preview reads one store's cart, but checkout cannot yet be tied to that store, so refuse.
+  if (!storeSlug?.trim()) throw new Error("A store slug is required to place an order");
+  throw new Error("Placing orders is disabled until checkout can be tied to one store");
 }
 
 /**
@@ -818,113 +534,8 @@ export async function getAvailableStores(): Promise<StoreResult[]> {
   }
 }
 
-/**
- * Search for products within a specific store by its URL slug.
- * Uses the store-specific search URL: instacart.com/store/<slug>/search/<query>
- */
-export async function searchProductsInStore(query: string, storeSlug: string, maxResults: number = 10): Promise<ProductResult[]> {
-  const { page } = await initBrowser();
-
-  try {
-    const searchUrl = `${INSTACART_BASE_URL}/store/${storeSlug}/search/${encodeURIComponent(query)}`;
-    await page.goto(searchUrl, { waitUntil: "domcontentloaded", timeout: DEFAULT_TIMEOUT });
-
-    // 5 s timeout: called once per store in a loop; 15 s × N stores compounds too slowly
-    await page.waitForSelector(
-      '[role="region"][aria-label^="Results for"] li, li[data-testid^="item_list_item_items_"]',
-      { timeout: 5000 }
-    ).catch(() => {});
-
-    await page.waitForTimeout(2000);
-
-    const storeName = storeSlug.replace(/-/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
-
-    const products = await page.evaluate((args: { max: number; slug: string; storeName: string }) => {
-      const results: ProductResult[] = [];
-
-      const resultsRegion = document.querySelector('[role="region"][aria-label^="Results for"]');
-      let productItems: NodeListOf<Element> | Element[] = resultsRegion
-        ? resultsRegion.querySelectorAll('li')
-        : document.querySelectorAll('li[data-testid^="item_list_item_items_"]:not([inert])');
-
-      if (productItems.length === 0) productItems = document.querySelectorAll('[role="group"][aria-label*="product card"]');
-      if (productItems.length === 0) {
-        const articles = document.querySelectorAll('article');
-        const matching = Array.from(articles).filter((el) => {
-          const text = el.textContent || '';
-          return /\$\d+\.\d{2}/.test(text) && !!el.querySelector('button[aria-label*="add" i]');
-        });
-        if (matching.length > 0) productItems = matching;
-      }
-
-      productItems.forEach((item, index) => {
-        if (index >= args.max) return;
-        if ((item as HTMLElement).hasAttribute?.('inert') || item.getAttribute('aria-hidden') === 'true') return;
-
-        const itemAriaLabel = item.getAttribute('aria-label') || '';
-        const isSlideWrapper = /^slide \d+ of \d+$/i.test(itemAriaLabel);
-
-        let name = '';
-
-        const addButton = item.querySelector('button[aria-label^="Add "]');
-        if (addButton) {
-          const lbl = addButton.getAttribute('aria-label') || '';
-          const newFmt = lbl.match(/^Add \d+(?:\s+(?:pkg|item|unit|ea|ct|lb|oz|bag|box|can|jar|bottle|bunch|each))?\s+(.+)/i);
-          if (newFmt) {
-            name = newFmt[1].trim();
-          } else {
-            const parts = lbl.split(',');
-            if (parts.length >= 2) name = parts[1].trim();
-          }
-        }
-
-        if (!name) {
-          const nameEl = item.querySelector('[data-testid*="name"], [data-testid*="title"], [class*="ItemName"], [class*="item-name"]');
-          name = nameEl?.textContent?.trim() || '';
-        }
-
-        if (!name) {
-          const img = item.querySelector('img[data-testid="item-card-image"], img[alt]:not([alt=""])') as HTMLImageElement | null;
-          if (img) name = img.getAttribute('alt') || '';
-        }
-
-        if (!name && !isSlideWrapper && itemAriaLabel) {
-          name = itemAriaLabel.replace(' product card', '').trim();
-        }
-
-        if (/\b(logo|banner|icon)\b/i.test(name)) return;
-
-        const textContent = item.textContent || '';
-        let price = '';
-        const currentPriceMatch = textContent.match(/Current price:?\s*\$?([\d.]+)/i);
-        const simplePriceMatch = textContent.match(/\$([\d]+\.[\d]{2})/);
-        if (currentPriceMatch) price = `$${currentPriceMatch[1]}`;
-        else if (simplePriceMatch) price = `$${simplePriceMatch[1]}`;
-
-        const perUnitMatch = textContent.match(/\$([\d.]+)\s*\/?\s*(lb|oz|ct|each|ea)/i);
-        const pricePerUnit = perUnitMatch ? `$${perUnitMatch[1]} / ${perUnitMatch[2]}` : undefined;
-
-        const quantityMatch = textContent.match(/(\d+(?:\.\d+)?\s*(?:oz|lb|ct|fl oz|gal|pt|qt))/i);
-        const quantity = quantityMatch ? quantityMatch[1].trim() : undefined;
-
-        const imageEl = item.querySelector('img') as HTMLImageElement;
-
-        const outOfStock = textContent.toLowerCase().includes('out of stock') ||
-          textContent.toLowerCase().includes('unavailable') ||
-          textContent.toLowerCase().includes('sold out');
-
-        if (name) {
-          results.push({ name, price, pricePerUnit, quantity, imageUrl: imageEl?.src || undefined, storeName: args.storeName, storeSlug: args.slug, inStock: !outOfStock });
-        }
-      });
-
-      return results;
-    }, { max: maxResults, slug: storeSlug, storeName });
-
-    return products;
-  } catch (error) {
-    throw new Error(`Failed to search in store ${storeSlug}: ${error instanceof Error ? error.message : String(error)}`);
-  }
+export async function searchProductsInStore(query: string, storeSlug: string, maxResults = 10): Promise<ProductResult[]> {
+  return searchProducts(query, maxResults, storeSlug);
 }
 
 /**

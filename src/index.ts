@@ -12,6 +12,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
   CallToolRequestSchema,
+  type CallToolRequest,
   ListToolsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 
@@ -19,9 +20,10 @@ import {
   checkLoginStatus,
   initiateLogin,
   searchProducts,
-  searchProductsInStore,
   compareProductPrices,
   addToCart,
+  removeFromCart,
+  getDeliveredOrder,
   viewCart,
   clearCart,
   previewOrder,
@@ -83,6 +85,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
         inputSchema: {
           type: "object",
           properties: {
+            storeSlug: { type: "string", description: "Store slug, such as wegmans" },
             query: {
               type: "string",
               description: "Search query (e.g., 'organic bananas', 'whole milk')",
@@ -102,6 +105,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
         inputSchema: {
           type: "object",
           properties: {
+            storeSlug: { type: "string", description: "Store slug, such as wegmans" },
             product: {
               type: "string",
               description: "Product name or search query",
@@ -115,12 +119,31 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
         },
       },
       {
+        name: "instacart_remove_from_cart",
+        description: "Remove a product by its exact name from a store cart.",
+        inputSchema: {
+          type: "object",
+          properties: { product: { type: "string" }, storeSlug: { type: "string" } },
+          required: ["product", "storeSlug"],
+        },
+      },
+      {
+        name: "instacart_delivered_order",
+        description: "Read a delivered order and its product lines from order history.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            offset: { type: "integer", minimum: 0, description: "Position in order history, with 0 for newest" },
+          },
+        },
+      },
+      {
         name: "instacart_view_cart",
         description:
           "View current Instacart cart contents, including items, quantities, and totals.",
         inputSchema: {
           type: "object",
-          properties: {},
+          properties: { storeSlug: { type: "string", description: "Defaults to the current or first available store" } },
         },
       },
       {
@@ -138,16 +161,17 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
           "Preview order before placing. Shows cart summary, delivery window, and any issues that need to be resolved.",
         inputSchema: {
           type: "object",
-          properties: {},
+          properties: { storeSlug: { type: "string", description: "Store whose cart to preview" } },
         },
       },
       {
         name: "instacart_place_order",
         description:
-          "Place the order. IMPORTANT: Set confirm=true only when you have explicit user confirmation. Without confirm=true, this returns a preview instead of placing the order.",
+          "Place the order. IMPORTANT: Set confirm=true only when you have explicit user confirmation. Without confirm=true, this returns a preview instead of placing the order. Placement is currently disabled.",
         inputSchema: {
           type: "object",
           properties: {
+            storeSlug: { type: "string", description: "Store whose cart to place; required with confirm=true" },
             confirm: {
               type: "boolean",
               description:
@@ -204,8 +228,13 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
 });
 
 // Tool execution
-server.setRequestHandler(CallToolRequestSchema, async (request) => {
-  const { name, arguments: args } = request.params;
+// The server does not enforce inputSchema, so a missing text argument would otherwise reach the browser.
+function requireText(value: unknown, field: string) {
+  if (typeof value !== "string" || !value.trim()) throw new Error(`${field} is required`);
+}
+
+async function callTool(request: CallToolRequest) {
+  const { name, arguments: args = {} } = request.params;
 
   try {
     switch (name) {
@@ -272,12 +301,14 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       case "instacart_search": {
-        const { query, maxResults = 10 } = args as {
+        const { query, maxResults = 10, storeSlug } = args as {
           query: string;
           maxResults?: number;
+          storeSlug?: string;
         };
 
-        const products = await searchProducts(query, Math.min(maxResults, 50));
+        requireText(query, "Query");
+        const products = await searchProducts(query, Math.min(maxResults, 50), storeSlug);
 
         return {
           content: [
@@ -299,12 +330,14 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       case "instacart_add_to_cart": {
-        const { product, quantity = 1 } = args as {
+        const { product, quantity = 1, storeSlug } = args as {
           product: string;
           quantity?: number;
+          storeSlug?: string;
         };
 
-        const result = await addToCart(product, quantity);
+        requireText(product, "Product");
+        const result = await addToCart(product, quantity, storeSlug);
 
         return {
           content: [
@@ -324,8 +357,22 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         };
       }
 
+      case "instacart_remove_from_cart": {
+        const { product, storeSlug } = args as { product: string; storeSlug: string };
+        if (!product?.trim() || !storeSlug?.trim()) throw new Error("Product and store slug are required");
+        const result = await removeFromCart(product, storeSlug);
+        return { content: [{ type: "text", text: JSON.stringify(result) }] };
+      }
+
+      case "instacart_delivered_order": {
+        const { offset } = args as { offset?: number };
+        const order = await getDeliveredOrder(offset);
+        return { content: [{ type: "text", text: JSON.stringify(order) }] };
+      }
+
       case "instacart_view_cart": {
-        const cart = await viewCart();
+        const { storeSlug } = args as { storeSlug?: string };
+        const cart = await viewCart(storeSlug);
 
         return {
           content: [
@@ -365,7 +412,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       case "instacart_preview_order": {
-        const preview = await previewOrder();
+        const { storeSlug } = args as { storeSlug?: string };
+        const preview = await previewOrder(storeSlug);
 
         return {
           content: [
@@ -375,9 +423,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                 {
                   success: true,
                   ...preview,
-                  note: preview.canPlace
-                    ? "Ready to place order. Use instacart_place_order with confirm=true to complete."
-                    : "Cannot place order. See issues field for required actions.",
+                  note: "Placing orders through this server is disabled.",
                 },
                 null,
                 2
@@ -388,10 +434,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       case "instacart_place_order": {
-        const { confirm = false } = args as { confirm?: boolean };
+        const { confirm = false, storeSlug } = args as { confirm?: boolean; storeSlug?: string };
 
-        if (!confirm) {
-          const preview = await previewOrder();
+        if (confirm !== true) {
+          const preview = await previewOrder(storeSlug);
           return {
             content: [
               {
@@ -401,9 +447,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                     success: true,
                     requiresConfirmation: true,
                     preview,
-                    message:
-                      "Order not placed. To place the order, call instacart_place_order with confirm=true. " +
-                      "IMPORTANT: Only do this after getting explicit user confirmation.",
+                    message: "Order not placed. Placing orders through this server is disabled.",
                   },
                   null,
                   2
@@ -413,48 +457,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           };
         }
 
-        const result = await placeOrder(true);
-
-        if ("requiresConfirmation" in result) {
-          return {
-            content: [
-              {
-                type: "text",
-                text: JSON.stringify(
-                  {
-                    success: false,
-                    requiresConfirmation: result.requiresConfirmation,
-                    preview: result.preview,
-                  },
-                  null,
-                  2
-                ),
-              },
-            ],
-          };
-        }
-
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(
-                {
-                  success: true,
-                  orderPlaced: true,
-                  confirmation: result,
-                  message: `Order ${result.orderId} placed successfully! Estimated delivery: ${result.estimatedDelivery}`,
-                },
-                null,
-                2
-              ),
-            },
-          ],
-        };
+        await placeOrder(true, storeSlug);
+        throw new Error("Placing orders is disabled");
       }
 
       case "instacart_set_address": {
         const { address } = args as { address: string };
+        requireText(address, "Address");
         const result = await setDeliveryAddress(address);
 
         return {
@@ -497,6 +506,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       case "instacart_compare_prices": {
         const { query, maxResultsPerStore = 3 } = args as { query: string; maxResultsPerStore?: number };
+        requireText(query, "Query");
         const result = await compareProductPrices(query, maxResultsPerStore);
 
         return {
@@ -559,6 +569,16 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       isError: true,
     };
   }
+}
+
+let pendingTool = Promise.resolve();
+server.setRequestHandler(CallToolRequestSchema, (request, { signal }) => {
+  const result = pendingTool.then(() => {
+    signal.throwIfAborted();
+    return callTool(request);
+  });
+  pendingTool = result.then(() => undefined, () => undefined);
+  return result;
 });
 
 // Cleanup on server close
