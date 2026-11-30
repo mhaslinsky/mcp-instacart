@@ -161,7 +161,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
           "Preview order before placing. Shows cart summary, delivery window, and any issues that need to be resolved.",
         inputSchema: {
           type: "object",
-          properties: {},
+          properties: { storeSlug: { type: "string", description: "Store whose cart to preview" } },
         },
       },
       {
@@ -171,6 +171,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
         inputSchema: {
           type: "object",
           properties: {
+            storeSlug: { type: "string", description: "Store whose cart to place; required with confirm=true" },
             confirm: {
               type: "boolean",
               description:
@@ -228,7 +229,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
 
 // Tool execution
 async function callTool(request: CallToolRequest) {
-  const { name, arguments: args } = request.params;
+  const { name, arguments: args = {} } = request.params;
 
   try {
     switch (name) {
@@ -404,7 +405,8 @@ async function callTool(request: CallToolRequest) {
       }
 
       case "instacart_preview_order": {
-        const preview = await previewOrder();
+        const { storeSlug } = args as { storeSlug?: string };
+        const preview = await previewOrder(storeSlug);
 
         return {
           content: [
@@ -427,10 +429,10 @@ async function callTool(request: CallToolRequest) {
       }
 
       case "instacart_place_order": {
-        const { confirm = false } = args as { confirm?: boolean };
+        const { confirm = false, storeSlug } = args as { confirm?: boolean; storeSlug?: string };
 
         if (confirm !== true) {
-          const preview = await previewOrder();
+          const preview = await previewOrder(storeSlug);
           return {
             content: [
               {
@@ -452,7 +454,7 @@ async function callTool(request: CallToolRequest) {
           };
         }
 
-        const result = await placeOrder(true);
+        const result = await placeOrder(true, storeSlug);
 
         if ("requiresConfirmation" in result) {
           return {

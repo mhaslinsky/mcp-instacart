@@ -324,7 +324,7 @@ export async function clearCart(): Promise<{ success: boolean; message: string }
 /**
  * Preview order (get order summary without placing)
  */
-export async function previewOrder(): Promise<{
+export async function previewOrder(storeSlug?: string): Promise<{
   canPlace: boolean;
   summary: CartSummary;
   deliveryWindow?: string;
@@ -334,7 +334,7 @@ export async function previewOrder(): Promise<{
   const { page } = await initBrowser();
 
   try {
-    const cart = await viewCart();
+    const cart = await viewCart(storeSlug);
     await page.goto(`${INSTACART_BASE_URL}/store/checkout`, { waitUntil: "domcontentloaded", timeout: DEFAULT_TIMEOUT });
     await page.waitForTimeout(2000);
     const issues: string[] = [];
@@ -377,22 +377,24 @@ export async function previewOrder(): Promise<{
 /**
  * Place order (requires explicit confirmation)
  */
-export async function placeOrder(confirmPlacement: boolean): Promise<OrderConfirmation | { requiresConfirmation: true; preview: Awaited<ReturnType<typeof previewOrder>> }> {
+export async function placeOrder(confirmPlacement: boolean, storeSlug?: string): Promise<OrderConfirmation | { requiresConfirmation: true; preview: Awaited<ReturnType<typeof previewOrder>> }> {
   if (confirmPlacement !== true) {
-    const preview = await previewOrder();
+    const preview = await previewOrder(storeSlug);
     return {
       requiresConfirmation: true,
       preview,
     };
   }
 
+  // Without a store, the confirm check could read a different store's cart than checkout places.
+  if (!storeSlug?.trim()) throw new Error("A store slug is required to place an order");
   const { page } = await initBrowser();
 
   try {
     await page.goto(`${INSTACART_BASE_URL}/store/checkout`, { waitUntil: "domcontentloaded", timeout: DEFAULT_TIMEOUT });
     await page.waitForTimeout(2000);
 
-    const preview = await previewOrder();
+    const preview = await previewOrder(storeSlug);
     if (!preview.canPlace) {
       throw new Error(`Cannot place order: ${preview.issues?.join(", ") || "Unknown issue"}`);
     }
