@@ -12,6 +12,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
   CallToolRequestSchema,
+  type CallToolRequest,
   ListToolsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 
@@ -19,9 +20,10 @@ import {
   checkLoginStatus,
   initiateLogin,
   searchProducts,
-  searchProductsInStore,
   compareProductPrices,
   addToCart,
+  removeFromCart,
+  getDeliveredOrder,
   viewCart,
   clearCart,
   previewOrder,
@@ -83,6 +85,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
         inputSchema: {
           type: "object",
           properties: {
+            storeSlug: { type: "string", description: "Store slug, such as wegmans" },
             query: {
               type: "string",
               description: "Search query (e.g., 'organic bananas', 'whole milk')",
@@ -102,6 +105,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
         inputSchema: {
           type: "object",
           properties: {
+            storeSlug: { type: "string", description: "Store slug, such as wegmans" },
             product: {
               type: "string",
               description: "Product name or search query",
@@ -115,12 +119,31 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
         },
       },
       {
+        name: "instacart_remove_from_cart",
+        description: "Remove a product by its exact name from a store cart.",
+        inputSchema: {
+          type: "object",
+          properties: { product: { type: "string" }, storeSlug: { type: "string" } },
+          required: ["product", "storeSlug"],
+        },
+      },
+      {
+        name: "instacart_delivered_order",
+        description: "Read a delivered order and its product lines from order history.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            offset: { type: "integer", minimum: 0, description: "Position in order history, with 0 for newest" },
+          },
+        },
+      },
+      {
         name: "instacart_view_cart",
         description:
           "View current Instacart cart contents, including items, quantities, and totals.",
         inputSchema: {
           type: "object",
-          properties: {},
+          properties: { storeSlug: { type: "string", description: "Defaults to the current or first available store" } },
         },
       },
       {
@@ -204,7 +227,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
 });
 
 // Tool execution
-server.setRequestHandler(CallToolRequestSchema, async (request) => {
+async function callTool(request: CallToolRequest) {
   const { name, arguments: args } = request.params;
 
   try {
@@ -272,12 +295,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       case "instacart_search": {
-        const { query, maxResults = 10 } = args as {
+        const { query, maxResults = 10, storeSlug } = args as {
           query: string;
           maxResults?: number;
+          storeSlug?: string;
         };
 
-        const products = await searchProducts(query, Math.min(maxResults, 50));
+        const products = await searchProducts(query, Math.min(maxResults, 50), storeSlug);
 
         return {
           content: [
@@ -299,12 +323,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       case "instacart_add_to_cart": {
-        const { product, quantity = 1 } = args as {
+        const { product, quantity = 1, storeSlug } = args as {
           product: string;
           quantity?: number;
+          storeSlug?: string;
         };
 
-        const result = await addToCart(product, quantity);
+        const result = await addToCart(product, quantity, storeSlug);
 
         return {
           content: [
@@ -324,8 +349,22 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         };
       }
 
+      case "instacart_remove_from_cart": {
+        const { product, storeSlug } = args as { product: string; storeSlug: string };
+        if (!product?.trim() || !storeSlug?.trim()) throw new Error("Product and store slug are required");
+        const result = await removeFromCart(product, storeSlug);
+        return { content: [{ type: "text", text: JSON.stringify(result) }] };
+      }
+
+      case "instacart_delivered_order": {
+        const { offset } = args as { offset?: number };
+        const order = await getDeliveredOrder(offset);
+        return { content: [{ type: "text", text: JSON.stringify(order) }] };
+      }
+
       case "instacart_view_cart": {
-        const cart = await viewCart();
+        const { storeSlug } = args as { storeSlug?: string };
+        const cart = await viewCart(storeSlug);
 
         return {
           content: [
@@ -390,7 +429,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       case "instacart_place_order": {
         const { confirm = false } = args as { confirm?: boolean };
 
-        if (!confirm) {
+        if (confirm !== true) {
           const preview = await previewOrder();
           return {
             content: [
@@ -559,6 +598,16 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       isError: true,
     };
   }
+}
+
+let pendingTool = Promise.resolve();
+server.setRequestHandler(CallToolRequestSchema, (request, { signal }) => {
+  const result = pendingTool.then(() => {
+    signal.throwIfAborted();
+    return callTool(request);
+  });
+  pendingTool = result.then(() => undefined, () => undefined);
+  return result;
 });
 
 // Cleanup on server close
