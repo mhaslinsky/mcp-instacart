@@ -423,9 +423,7 @@ async function callTool(request: CallToolRequest) {
                 {
                   success: true,
                   ...preview,
-                  note: preview.canPlace
-                    ? "Ready to place order. Use instacart_place_order with confirm=true to complete."
-                    : "Cannot place order. See issues field for required actions.",
+                  note: "Placing orders through this server is disabled.",
                 },
                 null,
                 2
@@ -449,9 +447,7 @@ async function callTool(request: CallToolRequest) {
                     success: true,
                     requiresConfirmation: true,
                     preview,
-                    message:
-                      "Order not placed. To place the order, call instacart_place_order with confirm=true. " +
-                      "IMPORTANT: Only do this after getting explicit user confirmation.",
+                    message: "Order not placed. Placing orders through this server is disabled.",
                   },
                   null,
                   2
@@ -461,44 +457,8 @@ async function callTool(request: CallToolRequest) {
           };
         }
 
-        const result = await placeOrder(true, storeSlug);
-
-        if ("requiresConfirmation" in result) {
-          return {
-            content: [
-              {
-                type: "text",
-                text: JSON.stringify(
-                  {
-                    success: false,
-                    requiresConfirmation: result.requiresConfirmation,
-                    preview: result.preview,
-                  },
-                  null,
-                  2
-                ),
-              },
-            ],
-          };
-        }
-
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(
-                {
-                  success: true,
-                  orderPlaced: true,
-                  confirmation: result,
-                  message: `Order ${result.orderId} placed successfully! Estimated delivery: ${result.estimatedDelivery}`,
-                },
-                null,
-                2
-              ),
-            },
-          ],
-        };
+        await placeOrder(true, storeSlug);
+        throw new Error("Placing orders is disabled");
       }
 
       case "instacart_set_address": {
