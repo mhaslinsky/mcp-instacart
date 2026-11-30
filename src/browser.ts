@@ -386,50 +386,9 @@ export async function placeOrder(confirmPlacement: boolean, storeSlug?: string):
     };
   }
 
-  // Without a store, the confirm check could read a different store's cart than checkout places.
+  // The preview reads one store's cart, but checkout cannot yet be tied to that store, so refuse.
   if (!storeSlug?.trim()) throw new Error("A store slug is required to place an order");
-  const { page } = await initBrowser();
-
-  try {
-    await page.goto(`${INSTACART_BASE_URL}/store/checkout`, { waitUntil: "domcontentloaded", timeout: DEFAULT_TIMEOUT });
-    await page.waitForTimeout(2000);
-
-    const preview = await previewOrder(storeSlug);
-    if (!preview.canPlace) {
-      throw new Error(`Cannot place order: ${preview.issues?.join(", ") || "Unknown issue"}`);
-    }
-
-    const placeOrderButton = await page.$(
-      '[data-testid="place-order"], button:has-text("Place order"), button:has-text("Submit order")'
-    );
-
-    if (!placeOrderButton) {
-      throw new Error("Could not find place order button");
-    }
-
-    await placeOrderButton.click();
-
-    await page.waitForURL(/\/orders\/|\/confirmation/, { timeout: 30000 });
-    await page.waitForTimeout(2000);
-
-    const confirmation = await page.evaluate(() => {
-      const orderIdEl = document.querySelector('[data-testid="order-id"], [class*="OrderId"]');
-      const deliveryEl = document.querySelector('[data-testid="estimated-delivery"], [class*="EstimatedDelivery"]');
-      const totalEl = document.querySelector('[data-testid="order-total"], [class*="OrderTotal"]');
-      const storeEl = document.querySelector('[data-testid="store-name"], [class*="StoreName"]');
-
-      return {
-        orderId: orderIdEl?.textContent?.trim() || "Unknown",
-        estimatedDelivery: deliveryEl?.textContent?.trim() || "Unknown",
-        total: totalEl?.textContent?.trim() || "Unknown",
-        storeName: storeEl?.textContent?.trim() || "Unknown",
-      };
-    });
-
-    return confirmation;
-  } catch (error) {
-    throw new Error(`Failed to place order: ${error instanceof Error ? error.message : String(error)}`);
-  }
+  throw new Error("Placing orders is disabled until checkout can be tied to one store");
 }
 
 /**

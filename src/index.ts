@@ -167,7 +167,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       {
         name: "instacart_place_order",
         description:
-          "Place the order. IMPORTANT: Set confirm=true only when you have explicit user confirmation. Without confirm=true, this returns a preview instead of placing the order.",
+          "Place the order. IMPORTANT: Set confirm=true only when you have explicit user confirmation. Without confirm=true, this returns a preview instead of placing the order. Placement is currently disabled.",
         inputSchema: {
           type: "object",
           properties: {
@@ -228,6 +228,11 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
 });
 
 // Tool execution
+// The server does not enforce inputSchema, so a missing text argument would otherwise reach the browser.
+function requireText(value: unknown, field: string) {
+  if (typeof value !== "string" || !value.trim()) throw new Error(`${field} is required`);
+}
+
 async function callTool(request: CallToolRequest) {
   const { name, arguments: args = {} } = request.params;
 
@@ -302,6 +307,7 @@ async function callTool(request: CallToolRequest) {
           storeSlug?: string;
         };
 
+        requireText(query, "Query");
         const products = await searchProducts(query, Math.min(maxResults, 50), storeSlug);
 
         return {
@@ -330,6 +336,7 @@ async function callTool(request: CallToolRequest) {
           storeSlug?: string;
         };
 
+        requireText(product, "Product");
         const result = await addToCart(product, quantity, storeSlug);
 
         return {
@@ -496,6 +503,7 @@ async function callTool(request: CallToolRequest) {
 
       case "instacart_set_address": {
         const { address } = args as { address: string };
+        requireText(address, "Address");
         const result = await setDeliveryAddress(address);
 
         return {
@@ -538,6 +546,7 @@ async function callTool(request: CallToolRequest) {
 
       case "instacart_compare_prices": {
         const { query, maxResultsPerStore = 3 } = args as { query: string; maxResultsPerStore?: number };
+        requireText(query, "Query");
         const result = await compareProductPrices(query, maxResultsPerStore);
 
         return {
