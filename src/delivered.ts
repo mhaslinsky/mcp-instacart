@@ -62,8 +62,18 @@ function pickReceiptItem(candidates: ReceiptItem[], name: string, knownSize: str
     const narrowed = pool.filter(keep);
     if (narrowed.length > 0) pool = narrowed;
   }
-  const [first] = pool;
-  return first && pool.every(item => item.label === first.label && item.price === first.price) ? first : undefined;
+  return interchangeable(pool);
+}
+
+// A charged line takes charged rows and a $0.00 line takes $0.00 rows whenever both kinds exist.
+function preferPriceKind(rows: ReceiptItem[], orderPrice: number | undefined) {
+  const wanted = rows.filter(item => (amount(item.price) === 0) === (orderPrice === 0));
+  return wanted.length > 0 ? wanted : rows;
+}
+
+function interchangeable(rows: ReceiptItem[]) {
+  const [first] = rows;
+  return first && rows.every(item => item.label === first.label && item.price === first.price) ? first : undefined;
 }
 
 export function parseDeliveredOrder(order: OrderDelivery, receiptItems: ReceiptItem[]) {
@@ -73,8 +83,7 @@ export function parseDeliveredOrder(order: OrderDelivery, receiptItems: ReceiptI
     throw new Error("Missing delivered order details");
   }
 
-  const unusedReceiptItems = receiptItems.slice();
-  const lines = order.orderItems.map((row, index) => {
+  const parsed = order.orderItems.map((row, index) => {
     const refunded = row.status === "refunded";
     const replaced = row.status === "replaced";
     const product = refunded ? row.item : row.currentItem;
@@ -87,42 +96,78 @@ export function parseDeliveredOrder(order: OrderDelivery, receiptItems: ReceiptI
         (!refunded && orderPrice === undefined) || (replaced && !row.item?.name)) {
       throw new Error(`Incomplete delivered order line ${index + 1}`);
     }
-
-    const knownSize = view?.displaySizeWithUnitString || view?.displaySizeString;
-    const candidates = unusedReceiptItems.filter(item => receiptSize(item.label, product.name) !== undefined);
-    const zeroRows = candidates.filter(item => amount(item.price) === 0);
-    const chargedRows = candidates.filter(item => amount(item.price) !== 0);
-    // A refunded line never takes a charged row, so the unmatched-charge check still sees it.
-    const receipt = refunded
-      ? zeroRows[0]
-      : pickReceiptItem(chargedRows.length > 0 ? chargedRows : zeroRows, product.name, knownSize, orderPrice);
-    const receiptPrice = amount(receipt?.price);
-    if (!refunded && receiptPrice === undefined) {
-      throw new Error(`Could not match receipt line ${index + 1}`);
-    }
-    if (receipt) unusedReceiptItems.splice(unusedReceiptItems.indexOf(receipt), 1);
-
-    const size = (receipt && receiptSize(receipt.label, product.name)) || knownSize || null;
-    const unitPrice = amount(view?.priceDescriptionString?.match(/^\$[\d,]+\.\d{2}/)?.[0]);
-
-    const from = pounds(view?.orderedQuantityDisplaySizeString);
-    const to = pounds(view?.displaySizeString);
     return {
-      store_product_id: productId,
+      index, refunded, replaced, productId, view, quantity, orderPrice,
       name: product.name,
-      size,
-      quantity,
-      unit_price: unitPrice ?? (orderPrice === undefined ? null : Number((orderPrice / quantity).toFixed(2))),
-      final_price: refunded ? 0 : receiptPrice!,
-      substitution: replaced ? { for_name: row.item!.name } : null,
-      refunded,
-      weight_adjusted: !refunded && from !== undefined && to !== undefined && from !== to ? { from, to } : null,
+      forName: replaced ? row.item!.name : undefined,
+      knownSize: view?.displaySizeWithUnitString || view?.displaySizeString,
+      receipt: undefined as ReceiptItem | undefined,
     };
   });
+
+  const productNames = new Set(parsed.map(line => line.name));
+  const unusedReceiptItems = receiptItems.slice();
+  const claim = (line: typeof parsed[number], item: ReceiptItem) => {
+    line.receipt = item;
+    unusedReceiptItems.splice(unusedReceiptItems.indexOf(item), 1);
+  };
+  // A label that is another product's exact name belongs to that product, not to a shorter prefix.
+  const candidatesFor = (line: typeof parsed[number]) => unusedReceiptItems.filter(item => {
+    const size = receiptSize(item.label, line.name);
+    return size === null || (size !== undefined && !productNames.has(item.label));
+  });
+  const delivered = parsed.filter(line => !line.refunded);
+
+  // Rows labeled with a line's own size go to that line before any price comparison.
+  for (const line of delivered) {
+    if (line.knownSize === undefined) continue;
+    const sized = candidatesFor(line).filter(item => receiptSize(item.label, line.name) === line.knownSize);
+    const pick = interchangeable(preferPriceKind(sized, line.orderPrice));
+    if (pick) claim(line, pick);
+  }
+  // Repeat so a line whose match is clear frees the remaining rows for an ambiguous one.
+  for (let progress = true; progress;) {
+    progress = false;
+    for (const line of delivered.filter(entry => !entry.receipt)) {
+      const pick = pickReceiptItem(preferPriceKind(candidatesFor(line), line.orderPrice), line.name, line.knownSize, line.orderPrice);
+      if (pick) {
+        claim(line, pick);
+        progress = true;
+      }
+    }
+  }
+  const unmatched = delivered.find(line => !line.receipt || amount(line.receipt.price) === undefined);
+  if (unmatched) throw new Error(`Could not match receipt line ${unmatched.index + 1}`);
+
+  // A refunded line takes only $0.00 rows, so the unmatched-charge check still sees a charged one.
+  for (const line of parsed.filter(entry => entry.refunded)) {
+    const zeroRows = candidatesFor(line).filter(item => amount(item.price) === 0);
+    if (zeroRows.length === 0) continue;
+    const pick = pickReceiptItem(zeroRows, line.name, line.knownSize, 0);
+    if (!pick) throw new Error(`Could not match receipt line ${line.index + 1}`);
+    claim(line, pick);
+  }
 
   if (unusedReceiptItems.some(item => amount(item.price) !== 0)) {
     throw new Error("Could not match all charged receipt lines");
   }
+
+  const lines = parsed.map(line => {
+    const unitPrice = amount(line.view?.priceDescriptionString?.match(/^\$[\d,]+\.\d{2}/)?.[0]);
+    const from = pounds(line.view?.orderedQuantityDisplaySizeString);
+    const to = pounds(line.view?.displaySizeString);
+    return {
+      store_product_id: line.productId,
+      name: line.name,
+      size: (line.receipt && receiptSize(line.receipt.label, line.name)) || line.knownSize || null,
+      quantity: line.quantity,
+      unit_price: unitPrice ?? (line.orderPrice === undefined ? null : Number((line.orderPrice / line.quantity).toFixed(2))),
+      final_price: line.refunded ? 0 : amount(line.receipt!.price)!,
+      substitution: line.forName ? { for_name: line.forName } : null,
+      refunded: line.refunded,
+      weight_adjusted: !line.refunded && from !== undefined && to !== undefined && from !== to ? { from, to } : null,
+    };
+  });
 
   return {
     store: order.retailer.name,

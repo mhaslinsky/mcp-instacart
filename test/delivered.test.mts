@@ -102,3 +102,44 @@ test("rejects same-name lines that no size or price can tell apart", () => {
     { status: "found", selectedQuantityValue: 1, currentItem: line("Test bread", "433", "$5.00") },
   ]), [{ label: "Test bread", price: "$4.00" }, { label: "Test bread", price: "$4.50" }]), /Could not match receipt line 1/);
 });
+
+test("gives sized rows to the line with that size before comparing prices", () => {
+  const receipt = parseDeliveredOrder(orderWith([
+    { status: "found", selectedQuantityValue: 1, currentItem: line("Test milk", "440", "$4.00") },
+    { status: "found", selectedQuantityValue: 1, currentItem: line("Test milk", "441", "$4.00", "64 oz") },
+  ]), [{ label: "Test milk", price: "$3.50" }, { label: "Test milk (64 oz)", price: "$4.00" }]);
+  assert.deepEqual(receipt.lines.map(entry => [entry.store_product_id, entry.final_price]), [["440", 3.5], ["441", 4]]);
+});
+
+test("keeps a bare label for the product with that exact name", () => {
+  const receipt = parseDeliveredOrder(orderWith([
+    { status: "found", selectedQuantityValue: 1, currentItem: line("Test bread", "450", "$5.00") },
+    { status: "found", selectedQuantityValue: 1, currentItem: line("Test bread (Rye)", "451", "$5.00") },
+  ]), [{ label: "Test bread (Rye)", price: "$5.00" }, { label: "Test bread", price: "$4.80" }]);
+  assert.deepEqual(receipt.lines.map(entry => [entry.store_product_id, entry.final_price]), [["450", 4.8], ["451", 5]]);
+});
+
+test("resolves a same-name line once the other line takes its clear match", () => {
+  const receipt = parseDeliveredOrder(orderWith([
+    { status: "found", selectedQuantityValue: 1, currentItem: line("Test bread", "460", "$5.00") },
+    { status: "found", selectedQuantityValue: 1, currentItem: line("Test bread", "461", "$3.00") },
+  ]), [{ label: "Test bread", price: "$4.80" }, { label: "Test bread", price: "$3.00" }]);
+  assert.deepEqual(receipt.lines.map(entry => [entry.store_product_id, entry.final_price]), [["460", 4.8], ["461", 3]]);
+});
+
+test("matches $0.00 rows by size for refunded and free lines", () => {
+  const receipt = parseDeliveredOrder(orderWith([
+    { status: "refunded", selectedQuantityValue: 1, item: line("Test milk", "470", "$2.00", "16 oz") },
+    { status: "refunded", selectedQuantityValue: 1, item: line("Test milk", "471", "$5.00", "64 oz") },
+    { status: "found", selectedQuantityValue: 1, currentItem: line("Test cocoa", "472", "$0.00", "8 oz") },
+    { status: "found", selectedQuantityValue: 1, currentItem: line("Test cocoa", "473", "$5.00", "32 oz") },
+  ]), [
+    { label: "Test milk (64 oz)", price: "$0.00" },
+    { label: "Test milk (16 oz)", price: "$0.00" },
+    { label: "Test cocoa", price: "$5.00" },
+    { label: "Test cocoa", price: "$0.00" },
+  ]);
+  assert.deepEqual(receipt.lines.map(entry => [entry.store_product_id, entry.size, entry.final_price]), [
+    ["470", "16 oz", 0], ["471", "64 oz", 0], ["472", "8 oz", 0], ["473", "32 oz", 5],
+  ]);
+});
