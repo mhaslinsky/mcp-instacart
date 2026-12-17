@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseDeliveredOrder } from "../dist/delivered.js";
+import { parseDeliveredOrder, readDeliveredOrder, receiptItemsFrom } from "../dist/delivered.js";
 
 const product = (name = "Test apples", productId = "410") => ({
   name,
@@ -170,4 +170,17 @@ test("refunded lines match in any order and keep their own size when unclear", (
     assert.deepEqual(sizes.sort(), [["500", "64 oz"], ["501", "16 oz"]]);
   }
   assert.equal(parseDeliveredOrder(orderWith([other]), rows).lines[0].size, "32 oz");
+});
+
+test("a toRefund line reads as refunded, and a substitution's block is named by its delivered row", () => {
+  const receipt = parseDeliveredOrder(orderWith([
+    { status: "replaced", selectedQuantityValue: 1, currentItem: line("Test lemons", "441", "$3.10"), item: line("Test limes", "440", "$3.50") },
+    { status: "toRefund", selectedQuantityValue: 1, currentItem: line("Test dates", "431", "$6.00"), item: line("Test dates", "431", "$6.00") },
+  ]), receiptItemsFrom([{ label: "Test limes", deliveredLabel: "Test lemons (2 ct)", price: "$3.10" }, { label: "Test blank" }]));
+  assert.deepEqual(receipt.lines.map(entry => [entry.name, entry.size, entry.refunded, entry.final_price]), [["Test lemons", "2 ct", false, 3.1], ["Test dates", null, true, 0]]);
+});
+
+test("an offset past the listed orders is end of history, not a failed read", async () => {
+  const details = { first: () => ({ waitFor: async () => {} }), count: async () => 2, nth: () => assert.fail("opened an order") };
+  assert.deepEqual(await readDeliveredOrder({ goto: async () => {}, getByText: () => details } as never, "https://example.test", 2), { end_of_history: true, offset: 2, orders_listed: 2 });
 });
