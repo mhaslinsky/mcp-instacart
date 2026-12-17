@@ -192,6 +192,9 @@ export function receiptItemsFrom(rows: { label?: string; deliveredLabel?: string
   });
 }
 
+/** How long an offset past the counted links may take to render before it counts as end of history. */
+const LATE_LINK_MS = 5000;
+
 /** An offset past the listed orders is its own result, so callers never confuse it with a failed read. */
 export function endOfHistory(offset: number, listed: number) {
   return { end_of_history: true as const, offset, orders_listed: listed };
@@ -203,8 +206,18 @@ export async function readDeliveredOrder(page: Page, baseUrl: string, offset: nu
     const details = page.getByText("View order detail", { exact: true });
     await details.first().waitFor({ timeout: 20000 });
     const listed = await details.count();
-    if (offset >= listed) return endOfHistory(offset, listed);
+    if (listed === 0) throw new Error("No listed orders after the first link appeared");
     const detail = details.nth(offset);
+    if (offset >= listed) {
+      // count() does not wait, so a list still rendering could look short; give the link time, then recount.
+      try { await detail.waitFor({ timeout: LATE_LINK_MS }); }
+      catch (error) {
+        if (!(error instanceof Error && error.name === "TimeoutError")) throw error;
+        const recounted = await details.count();
+        if (recounted > 0 && offset >= recounted) return endOfHistory(offset, recounted);
+        throw error;
+      }
+    }
     let delivery: OrderDelivery | undefined;
     const response = page.waitForResponse(async response => {
       if (!response.ok() || new URL(response.url()).origin !== baseUrl ||
