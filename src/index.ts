@@ -129,7 +129,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: "instacart_delivered_order",
-        description: "Read a delivered order and its product lines from order history.",
+        description: "Read a delivered order and its product lines from order history. An offset past the listed orders returns end_of_history: true instead of an order.",
         inputSchema: {
           type: "object",
           properties: {

@@ -84,14 +84,15 @@ export function parseDeliveredOrder(order: OrderDelivery, receiptItems: ReceiptI
   }
 
   const parsed = order.orderItems.map((row, index) => {
-    const refunded = row.status === "refunded";
+    // toRefund is a line Instacart did not charge and will refund, so it reads like a refunded line.
+    const refunded = row.status === "refunded" || row.status === "toRefund";
     const replaced = row.status === "replaced";
     const product = refunded ? row.item : row.currentItem;
     const productId = product?.basketProduct?.item?.productId;
     const view = product?.viewSection;
     const quantity = row.selectedQuantityValue;
     const orderPrice = amount(view?.customerPriceString);
-    if (!["found", "replaced", "refunded"].includes(row.status) ||
+    if (!["found", "replaced", "refunded", "toRefund"].includes(row.status) ||
         !product?.name || !productId || !Number.isFinite(quantity) || quantity <= 0 ||
         (!refunded && orderPrice === undefined) || (replaced && !row.item?.name)) {
       throw new Error(`Incomplete delivered order line ${index + 1}`);
@@ -183,11 +184,40 @@ export function parseDeliveredOrder(order: OrderDelivery, receiptItems: ReceiptI
   };
 }
 
+/** A substitution's receipt block lists the wanted item first and the delivered one second; the delivered row names the line. */
+export function receiptItemsFrom(rows: { label?: string; deliveredLabel?: string; price?: string }[]): ReceiptItem[] {
+  return rows.flatMap(row => {
+    const label = row.deliveredLabel || row.label;
+    return label && row.price ? [{ label, price: row.price }] : [];
+  });
+}
+
+/** How long an offset past the counted links may take to render before it counts as end of history. */
+const LATE_LINK_MS = 5000;
+
+/** An offset past the listed orders is its own result, so callers never confuse it with a failed read. */
+export function endOfHistory(offset: number, listed: number) {
+  return { end_of_history: true as const, offset, orders_listed: listed };
+}
+
 export async function readDeliveredOrder(page: Page, baseUrl: string, offset: number) {
   try {
     await page.goto(`${baseUrl}/store/account/orders`, { waitUntil: "domcontentloaded" });
-    const detail = page.getByText("View order detail", { exact: true }).nth(offset);
-    await detail.waitFor({ timeout: 20000 });
+    const details = page.getByText("View order detail", { exact: true });
+    await details.first().waitFor({ timeout: 20000 });
+    const listed = await details.count();
+    if (listed === 0) throw new Error("No listed orders after the first link appeared");
+    const detail = details.nth(offset);
+    if (offset >= listed) {
+      // count() does not wait, so a list still rendering could look short; give the link time, then recount.
+      try { await detail.waitFor({ timeout: LATE_LINK_MS }); }
+      catch (error) {
+        if (!(error instanceof Error && error.name === "TimeoutError")) throw error;
+        const recounted = await details.count();
+        if (recounted > 0 && offset >= recounted) return endOfHistory(offset, recounted);
+        throw error;
+      }
+    }
     let delivery: OrderDelivery | undefined;
     const response = page.waitForResponse(async response => {
       if (!response.ok() || new URL(response.url()).origin !== baseUrl ||
@@ -216,13 +246,16 @@ export async function readDeliveredOrder(page: Page, baseUrl: string, offset: nu
         has: receiptPage.locator(".total:not(.strike)"),
       });
       await rows.first().waitFor({ timeout: 15000 });
-      const receiptItems = await rows.evaluateAll(items => items.flatMap(item => {
+      const rawItems = await rows.evaluateAll(items => items.flatMap(item => {
         if (!(item instanceof HTMLElement)) return [];
-        const label = item.innerText.trim().split("\n")[0]?.trim();
-        const price = item.querySelector(".total:not(.strike)")?.textContent?.trim();
-        return label && price ? [{ label, price }] : [];
+        const firstLine = (element: Element | null) => element instanceof HTMLElement ? element.innerText.trim().split("\n")[0]?.trim() : undefined;
+        return [{
+          label: firstLine(item),
+          deliveredLabel: firstLine(item.querySelector(".item-row.item-delivered")),
+          price: item.querySelector(".total:not(.strike)")?.textContent?.trim(),
+        }];
       }));
-      return parseDeliveredOrder(delivery, receiptItems);
+      return parseDeliveredOrder(delivery, receiptItemsFrom(rawItems));
     } finally {
       await receiptPage.close();
     }

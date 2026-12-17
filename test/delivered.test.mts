@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseDeliveredOrder } from "../dist/delivered.js";
+import { parseDeliveredOrder, readDeliveredOrder, receiptItemsFrom } from "../dist/delivered.js";
 
 const product = (name = "Test apples", productId = "410") => ({
   name,
@@ -170,4 +170,41 @@ test("refunded lines match in any order and keep their own size when unclear", (
     assert.deepEqual(sizes.sort(), [["500", "64 oz"], ["501", "16 oz"]]);
   }
   assert.equal(parseDeliveredOrder(orderWith([other]), rows).lines[0].size, "32 oz");
+});
+
+test("a toRefund line reads as refunded, and a substitution's block is named by its delivered row", () => {
+  const receipt = parseDeliveredOrder(orderWith([
+    { status: "replaced", selectedQuantityValue: 1, currentItem: line("Test lemons", "441", "$3.10"), item: line("Test limes", "440", "$3.50") },
+    { status: "toRefund", selectedQuantityValue: 1, currentItem: line("Test dates", "431", "$6.00"), item: line("Test dates", "431", "$6.00") },
+  ]), receiptItemsFrom([{ label: "Test limes", deliveredLabel: "Test lemons (2 ct)", price: "$3.10" }, { label: "Test blank" }]));
+  assert.deepEqual(receipt.lines.map(entry => [entry.name, entry.size, entry.refunded, entry.final_price]), [["Test lemons", "2 ct", false, 3.1], ["Test dates", null, true, 0]]);
+});
+
+// A fake orders page: `counts` are successive link counts, and a missing nth link times out like patchright.
+function ordersPage({ counts, lateLink = false, failRead = false }: { counts: number[]; lateLink?: boolean; failRead?: boolean }) {
+  const clicked: number[] = [];
+  const timeout = () => Promise.reject(Object.assign(new Error("timed out"), { name: "TimeoutError" }));
+  const details = { first: () => ({ waitFor: async () => {} }), count: async () => counts.shift() ?? 0, nth: (index: number) => ({ waitFor: () => lateLink ? Promise.resolve() : timeout(), click: async () => { clicked.push(index); } }) };
+  const delivery = { ...orderWith([{ status: "found", selectedQuantityValue: 1, currentItem: line("Test apples", "410", "$6.50") }]), receiptUrl: "/orders/test/receipt" };
+  const response = { ok: () => true, url: () => "https://example.test/graphql", json: async () => ({ data: { orderDelivery: delivery } }) };
+  const rows = { first: () => ({ waitFor: async () => {} }), evaluateAll: async () => [{ label: "Test apples", price: "$6.50" }] };
+  const receiptPage = { goto: async () => {}, locator: () => ({ filter: () => rows }), close: async () => {} };
+  const page = { goto: async () => {}, getByText: () => details, context: () => ({ newPage: async () => receiptPage }),
+    waitForResponse: async (match: (reply: typeof response) => Promise<boolean>) => { if (failRead || !(await match(response))) throw new Error("no response"); return response; } };
+  return { page: page as never, clicked };
+}
+const read = (fake: ReturnType<typeof ordersPage>, offset: number) => readDeliveredOrder(fake.page, "https://example.test", offset);
+
+test("end of history is answered only after the offset's link fails to appear and a recount agrees", async () => {
+  const late = ordersPage({ counts: [1, 2], lateLink: true });
+  assert.equal(((await read(late, 1)) as { order_id?: string }).order_id, "test-order");
+  assert.deepEqual(late.clicked, [1]);
+  const short = ordersPage({ counts: [2, 2] });
+  assert.deepEqual(await read(short, 2), { end_of_history: true, offset: 2, orders_listed: 2 });
+  assert.deepEqual(short.clicked, []);
+  await assert.rejects(read(ordersPage({ counts: [0] }), 0), /Could not read delivered order details/);
+});
+
+test("a failed read at an in-range offset stays a failure", async () => {
+  await assert.rejects(read(ordersPage({ counts: [2], failRead: true }), 1), /Could not read delivered order details/);
 });
